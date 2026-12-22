@@ -55,6 +55,7 @@ def _scrub_dict(d: Any, token: str) -> Any:
 # Valid API mode → allowed HTTP methods mapping
 API_MODE_METHODS = {
     "readonly": ["GET"],
+    "readonly_show": ["GET", "POST"],
     "readwrite": ["GET", "POST", "PUT", "PATCH"],
     "all": ["GET", "POST", "PUT", "PATCH", "DELETE"],
 }
@@ -86,7 +87,8 @@ class DenoSandbox:
             deno_path: Path to Deno binary
             api_host: API host for Deno network allowlist
             timeout: Max execution time in seconds
-            api_mode: "readonly" (GET), "readwrite" (GET+POST+PUT+PATCH), "all" (includes DELETE)
+            api_mode: "readonly" (GET), "readonly_show" (GET + POST showCommands only),
+                "readwrite" (GET+POST+PUT+PATCH), "all" (includes DELETE)
             rate_limit: Max executions per minute (0 = unlimited)
             max_concurrent: Max parallel Deno processes
             obfuscated: If True, inject de-obfuscation mapping so obfuscated
@@ -132,7 +134,72 @@ class DenoSandbox:
             return ""
         from .obfuscator import generate_deobfuscation_js
         return generate_deobfuscation_js()
-    
+
+    def _readonly_show_guard_js(self) -> str:
+        """POST path and body policy, injected only in readonly_show mode."""
+        if self.api_mode != "readonly_show":
+            return ""
+        return r"""
+      if (upperMethod === "POST") {
+        const badPath = typeof path !== "string" || path.length < 2
+          || path[0] !== "/" || path[1] === "/";
+        if (badPath) {
+          throw new Error("readonly_show: path must be a string starting with a single /");
+        }
+        const forbidden = path.includes("..") || path.includes("\\")
+          || path.includes("%") || path.includes("?") || path.includes("#");
+        if (forbidden) {
+          throw new Error("readonly_show: path contains forbidden characters");
+        }
+        for (let i = 0; i < path.length; i++) {
+          const code = path.charCodeAt(i);
+          if (code <= 0x20 || code === 0x7f) {
+            throw new Error("readonly_show: path contains whitespace or control characters");
+          }
+        }
+        if (url.origin !== new URL(_baseUrl).origin) {
+          throw new Error("readonly_show: request origin does not match the API base URL");
+        }
+        const showPath = /^\/network-troubleshooting\/v1\/(cx|aps|aos-s|gateways)\/[A-Za-z0-9]+\/showCommands$/;
+        if (!showPath.test(url.pathname)) {
+          throw new Error("readonly_show: POST is only allowed for showCommands paths");
+        }
+        const plainBody = body !== null && typeof body === "object"
+          && !Array.isArray(body) && Object.getPrototypeOf(body) === Object.prototype;
+        if (!plainBody) {
+          throw new Error("readonly_show: body must be a plain object");
+        }
+        const bodyKeys = Object.keys(body);
+        const exactKeys = bodyKeys.length === 1 && bodyKeys[0] === "commands"
+          && Object.getOwnPropertySymbols(body).length === 0;
+        if (!exactKeys) {
+          throw new Error("readonly_show: body keys must be exactly [\"commands\"]");
+        }
+        const commands = body.commands;
+        if (!Array.isArray(commands) || commands.length < 1 || commands.length > 20) {
+          throw new Error("readonly_show: commands must be an array of 1 to 20 strings");
+        }
+        for (const element of commands) {
+          if (typeof element !== "string") {
+            throw new Error("readonly_show: each command must be a string");
+          }
+          for (let i = 0; i < element.length; i++) {
+            const code = element.charCodeAt(i);
+            if (code < 0x20 || code > 0x7e) {
+              throw new Error("readonly_show: command contains a non-ASCII or non-printable character");
+            }
+          }
+          if (/[;|&`$><]/.test(element)) {
+            throw new Error("readonly_show: command contains a forbidden character");
+          }
+          const c = element.trim();
+          if (!/^show\b.+/i.test(c)) {
+            throw new Error("readonly_show: each command must be a show command with arguments");
+          }
+        }
+      }
+"""
+
     def _check_rate_limit(self) -> Optional[str]:
         """Check if rate limit is exceeded. Returns error message or None."""
         if self.rate_limit <= 0:
@@ -462,7 +529,7 @@ const {self.client_name} = await (async () => {{
           }}
         }});
       }}
-      
+{self._readonly_show_guard_js()}
       const headers = {{
         'Content-Type': 'application/json',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
