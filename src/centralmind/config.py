@@ -82,10 +82,14 @@ class ServerConfig(BaseSettings):
     )
     # Safety: restrict which HTTP methods the execute tool can use
     # Default: read-only (GET only). Set to "readwrite" or "all" for full access.
-    # Options: "readonly" (GET only), "readwrite" (GET+POST+PUT+PATCH), "all" (includes DELETE)
+    # Options: "readonly" (GET only), "readonly_show" (GET + POST showCommands only),
+    # "readwrite" (GET+POST+PUT+PATCH), "all" (includes DELETE)
     centralmind_api_mode: str = Field(
         default="readonly",
-        description="API access mode: readonly (GET), readwrite (GET+POST+PUT+PATCH), all (includes DELETE)",
+        description=(
+            "API access mode: readonly (GET), readonly_show (GET + POST showCommands only), "
+            "readwrite (GET+POST+PUT+PATCH), all (includes DELETE)"
+        ),
     )
     # Rate limiting: max sandbox executions per minute (0 = unlimited)
     centralmind_rate_limit: int = Field(
