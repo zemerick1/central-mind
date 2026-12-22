@@ -9,9 +9,11 @@ import pytest
 from centralmind.spec_fetcher import (
     _looks_like_oas,
     _slugify,
-    discover_specs,
-    fetch_spec,
+    definition_for_category,
+    fetch_all_specs_for_project,
+    merge_oas_fragments,
     merge_specs,
+    oas_from_markdown,
 )
 
 
@@ -178,91 +180,146 @@ class TestMergeSpecs:
         assert tag_names == sorted(tag_names)
 
 
-class TestDiscoverSpecs:
-    """Tests for discover_specs (mocked HTTP)."""
+class TestDefinitionForCategory:
+    """Category title → uploaded definition filename."""
 
-    @pytest.fixture
-    def mock_ssr_props(self):
-        """SSR props HTML payload mimicking ReadMe SuperHub."""
+    def test_single_definition_takes_every_category(self):
+        assert definition_for_category("Anything", ["only.json"]) == "only.json"
+
+    def test_exact_stem(self):
+        names = ["monitoring-v2.json", "network-config-v1.json"]
+        assert definition_for_category("Monitoring V2", names) == "monitoring-v2.json"
+
+    def test_unique_prefix(self):
+        names = ["network-config-v1alpha1.json", "monitoring.json"]
+        assert definition_for_category("Network Config", names) == "network-config-v1alpha1.json"
+
+    def test_ambiguous_prefix_returns_none(self):
+        names = ["network-config-v1.json", "network-config-v2.json"]
+        assert definition_for_category("Network Config", names) is None
+
+
+class TestOasFromMarkdown:
+    def test_first_oas_fence(self):
+        text = (
+            "# Get APs\n\n"
+            "```json\n"
+            '{"not": "a spec"}\n'
+            "```\n\n"
+            "```json\n"
+            '{"openapi": "3.1.0", "info": {"title": "Mon"}, "paths": {"/aps": {"get": {}}}}\n'
+            "```\n"
+        )
+        spec = oas_from_markdown(text)
+        assert spec is not None
+        assert spec["info"]["title"] == "Mon"
+        assert "/aps" in spec["paths"]
+
+    def test_no_oas(self):
+        assert oas_from_markdown("```json\n{\"foo\": 1}\n```") is None
+        assert oas_from_markdown("no fences") is None
+
+
+class TestMergeOasFragments:
+    def test_unions_paths_and_components_first_wins(self):
+        first = {
+            "openapi": "3.1.0",
+            "info": {"title": "Mon"},
+            "paths": {"/aps": {"get": {"operationId": "getAPs"}}},
+            "components": {"schemas": {"AP": {"type": "object", "description": "first"}}},
+            "tags": [{"name": "APs"}],
+        }
+        second = {
+            "openapi": "3.0.0",
+            "info": {"title": "Other"},
+            "paths": {
+                "/aps": {"get": {"operationId": "other"}, "post": {"operationId": "create"}},
+                "/clients": {"get": {"operationId": "getClients"}},
+            },
+            "components": {"schemas": {"AP": {"type": "object", "description": "second"}, "Client": {"type": "object"}}},
+            "tags": [{"name": "APs"}, {"name": "Clients"}],
+        }
+        merged = merge_oas_fragments([first, second])
+        assert merged["openapi"] == "3.1.0"
+        assert merged["info"]["title"] == "Mon"
+        assert merged["paths"]["/aps"]["get"]["operationId"] == "getAPs"
+        assert merged["paths"]["/aps"]["post"]["operationId"] == "create"
+        assert "/clients" in merged["paths"]
+        assert merged["components"]["schemas"]["AP"]["description"] == "first"
+        assert "Client" in merged["components"]["schemas"]
+        assert [tag["name"] for tag in merged["tags"]] == ["APs", "Clients"]
+
+
+class TestMarkdownRebuild:
+    """Rebuild definitions from reference markdown (mocked HTTP, no network)."""
+
+    def _page(self, props: dict) -> bytes:
+        return f'<script id="ssr-props">{json.dumps(props)}</script>'.encode()
+
+    def _md(self, path: str, operation_id: str) -> bytes:
+        spec = {
+            "openapi": "3.1.0",
+            "info": {"title": "Monitoring", "version": "1"},
+            "paths": {path: {"get": {"operationId": operation_id}}},
+        }
+        return f"# page\n\n```json\n{json.dumps(spec)}\n```\n".encode()
+
+    @patch("centralmind.spec_fetcher._http_get")
+    def test_rebuilds_and_skips_definition_without_pages(self, mock_get):
         props = {
             "apiDefinitions": [
                 {"filename": "monitoring-v2.json", "type": "openapi"},
-                {"filename": "reporting-v1.json", "type": "openapi"},
+                {"filename": "orphan.json", "type": "openapi"},
+                {"filename": "notes.json", "type": "guide"},
             ],
-            "context": {
-                "project": {
-                    "stable": {
-                        "apiRegistries": [
-                            {"filename": "monitoring-v2.json", "uuid": "uuid-mon-001"},
-                            {"filename": "reporting-v1.json", "uuid": "uuid-rpt-001"},
-                            # Older version — should be overridden
-                            {"filename": "monitoring-v2.json", "uuid": "uuid-mon-old"},
-                        ]
-                    }
-                }
+            "version": {
+                "apiRegistries": [
+                    {"filename": "monitoring-v2.json", "uuid": "uuid-mon"},
+                ]
             },
+            "sidebar": [
+                {
+                    "pages": [
+                        {
+                            "type": "endpoint",
+                            "slug": "get-aps",
+                            "category": "/categories/reference/Monitoring%20V2",
+                        },
+                        {
+                            "type": "endpoint",
+                            "slug": "get-clients",
+                            "category": "/categories/reference/Monitoring%20V2",
+                        },
+                        {"type": "basic", "slug": "overview"},
+                    ]
+                }
+            ],
         }
-        return f'<script id="ssr-props">{json.dumps(props)}</script>'
 
-    @patch("centralmind.spec_fetcher._http_get")
-    def test_discovers_specs(self, mock_get, mock_ssr_props):
-        mock_get.return_value = mock_ssr_props.encode()
-        specs = discover_specs("new-central")
+        def fake_get(url: str) -> bytes:
+            if url.endswith("/new-central/reference"):
+                return self._page(props)
+            if url.endswith("/get-aps.md"):
+                return self._md("/aps", "getAPs")
+            if url.endswith("/get-clients.md"):
+                return self._md("/clients", "getClients")
+            raise AssertionError(url)
 
-        assert len(specs) == 2
-        filenames = {s["filename"] for s in specs}
-        assert "monitoring-v2.json" in filenames
-        assert "reporting-v1.json" in filenames
-
-    @patch("centralmind.spec_fetcher._http_get")
-    def test_uuid_latest_wins(self, mock_get, mock_ssr_props):
-        """Later registry entries (more recent) should override earlier ones."""
-        mock_get.return_value = mock_ssr_props.encode()
-        specs = discover_specs("new-central")
-
-        # The uuid for monitoring-v2.json should NOT be uuid-mon-old
-        # because uuid-mon-old appears BEFORE uuid-mon-001 in the registries
-        # list, and later entries override. Wait — actually it's the opposite:
-        # uuid-mon-old appears AFTER uuid-mon-001, so uuid-mon-old wins.
-        # Let's check what the fixture actually has.
-        mon_spec = next(s for s in specs if s["filename"] == "monitoring-v2.json")
-        # uuid-mon-old is last in the list, so it overrides uuid-mon-001
-        assert mon_spec["uuid"] == "uuid-mon-old"
+        mock_get.side_effect = fake_get
+        specs = fetch_all_specs_for_project("new-central")
+        assert len(specs) == 1
+        assert set(specs[0]["paths"]) == {"/aps", "/clients"}
+        assert specs[0]["paths"]["/aps"]["get"]["operationId"] == "getAPs"
 
     @patch("centralmind.spec_fetcher._http_get")
     def test_no_ssr_props_raises(self, mock_get):
         mock_get.return_value = b"<html><body>No props here</body></html>"
         with pytest.raises(RuntimeError, match="no ssr-props"):
-            discover_specs("new-central")
+            fetch_all_specs_for_project("new-central")
 
     @patch("centralmind.spec_fetcher._http_get")
     def test_no_definitions_raises(self, mock_get):
-        props = {"apiDefinitions": [], "context": {"project": {"stable": {"apiRegistries": []}}}}
-        html = f'<script id="ssr-props">{json.dumps(props)}</script>'
-        mock_get.return_value = html.encode()
-        with pytest.raises(RuntimeError, match="no OpenAPI definitions"):
-            discover_specs("new-central")
-
-
-class TestFetchSpec:
-    """Tests for fetch_spec (mocked HTTP)."""
-
-    @patch("centralmind.spec_fetcher._http_get")
-    def test_valid_spec(self, mock_get):
-        spec = {"openapi": "3.1.0", "info": {"title": "Test"}, "paths": {"/foo": {}}}
-        mock_get.return_value = json.dumps(spec).encode()
-        result = fetch_spec("some-uuid")
-        assert result is not None
-        assert result["openapi"] == "3.1.0"
-
-    @patch("centralmind.spec_fetcher._http_get")
-    def test_invalid_json(self, mock_get):
-        mock_get.return_value = b"not json"
-        result = fetch_spec("some-uuid")
-        assert result is None
-
-    @patch("centralmind.spec_fetcher._http_get")
-    def test_not_oas(self, mock_get):
-        mock_get.return_value = json.dumps({"foo": "bar"}).encode()
-        result = fetch_spec("some-uuid")
-        assert result is None
+        props = {"apiDefinitions": [], "sidebar": []}
+        mock_get.return_value = self._page(props)
+        with pytest.raises(RuntimeError, match="no openapi/swagger definitions"):
+            fetch_all_specs_for_project("new-central")

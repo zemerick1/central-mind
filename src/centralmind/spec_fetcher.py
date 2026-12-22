@@ -6,21 +6,16 @@ Adapted from nowireless4u/hpe-networking-mcp ``fetch_aruba_oas.py``.
 Aruba's developer hub (``developer.arubanetworks.com``) runs on ReadMe's
 "SuperHub" platform.  Each project (``new-central``, ``cppm``, ``uxi``, …)
 publishes its API reference as **multiple** uploaded OpenAPI definitions.  The
-reference page server-renders a ``<script id="ssr-props">`` JSON block
-containing:
-
-* ``apiDefinitions`` — the active branch's current specs (filename + uri).
-* ``context.project.stable.apiRegistries`` — every uploaded version, each with
-  a per-file ``uuid``.
-
-This module parses ssr-props, resolves each filename to its registry ``uuid``,
-and fetches the compiled OAS by uuid from the ReadMe dash API::
-
-    https://dash.readme.com/api/v1/api-registry/<uuid>
+reference page server-renders a ``<script id="ssr-props">`` JSON block.  The
+ReadMe api-registry download (``dash.readme.com/api/v1/api-registry/<uuid>``)
+now returns 404, so each uploaded definition is rebuilt from the public
+reference markdown pages: sidebar endpoint pages are grouped by category onto
+a definition filename, each ``<slug>/reference/<page>.md`` contributes the
+first fenced OpenAPI document, and those fragments are unioned.
 
 For **Central** we merge the MRT and Config specs into a single consolidated
-``openAPI.json`` (the format this project already consumes).  For other
-platforms we write individual ``<platform>.openapi.json`` files.
+``central.json``.  For other platforms we write individual ``<platform>.json``
+files.
 
 Usage::
 
@@ -43,8 +38,10 @@ import re
 import ssl
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import httpx
 
@@ -72,17 +69,45 @@ PLATFORM_PROJECTS: list[dict[str, str]] = [
 # ReadMe SuperHub scraping
 # ──────────────────────────────────────────────────────────────────────
 _SSR_PROPS_RE = re.compile(r'<script id="ssr-props"[^>]*>(.*?)</script>', re.DOTALL)
-_README_REGISTRY = "https://dash.readme.com/api/v1/api-registry"
+_MD_JSON_FENCE_RE = re.compile(r"```json[^\n]*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_CATEGORY_RE = re.compile(r"/categories/reference/([^/?#]+)")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 _UA = "Mozilla/5.0 (compatible; centralmind-oas-sync/1.0)"
-_TIMEOUT = 30
+_TIMEOUT = 60
 _RETRIES = 3
-_RETRY_BACKOFF = 3  # seconds, multiplied by attempt number
+_RATE_RETRIES = 6
+_RETRY_BACKOFF = 3  # seconds; exponential for 429/5xx, linear otherwise
+_RETRY_AFTER_CAP = 60
+_MD_WORKERS = 4
 
 # Module-level SSL verify setting.  Configured by _configure_ssl_verify()
 # before any HTTP calls are made.
 _ssl_verify: ssl.SSLContext | bool = True
+
+
+def _is_cert_error(exc: BaseException) -> bool:
+    """True when *exc* is a TLS certificate verification failure."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        text = str(cur)
+        if "CERTIFICATE_VERIFY_FAILED" in text or "certificate verify failed" in text:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _disable_ssl_verify(reason: BaseException) -> None:
+    """Stop checking certificates after a proxy intercept rejects the chain."""
+    global _ssl_verify  # noqa: PLW0603
+    if _ssl_verify is False:
+        return
+    logger.warning("SSL verification failed (%s); continuing without certificate checks", reason)
+    _ssl_verify = False
 
 
 def _configure_ssl_verify(*, no_verify: bool = False) -> None:
@@ -120,15 +145,37 @@ def _configure_ssl_verify(*, no_verify: bool = False) -> None:
     _ssl_verify = True
 
 
+def _status_code(exc: Exception) -> int | None:
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _retry_delay(attempt: int, exc: Exception) -> int:
+    """Seconds to wait. Numeric Retry-After wins; otherwise exponential backoff."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    raw = ""
+    if headers is not None:
+        raw = str(headers.get("Retry-After") or "").strip()
+    if raw.isdigit():
+        return min(int(raw), _RETRY_AFTER_CAP)
+    return min(_RETRY_BACKOFF * (2 ** (attempt - 1)), _RETRY_AFTER_CAP)
+
+
 def _http_get(url: str) -> bytes:
     """GET *url* with a browser UA and bounded retries; raise on final failure.
 
-    Uses httpx with the SSL context configured by ``_configure_ssl_verify()``.
-    On corporate networks the system cert store is preferred over certifi so
-    that TLS-intercepting proxy CAs are trusted automatically.
+    404 fails immediately.  429 and 5xx use Retry-After when it is a number of
+    seconds, otherwise exponential backoff, up to ``_RATE_RETRIES``.  Other
+    errors use a shorter linear backoff.  A certificate failure disables
+    verification for the rest of the run (corporate TLS intercept).
     """
+    global _ssl_verify  # noqa: PLW0603
     last_exc: Exception | None = None
-    for attempt in range(1, _RETRIES + 1):
+    attempt = 1
+    limit = _RETRIES
+    while attempt <= limit:
         try:
             resp = httpx.get(
                 url,
@@ -137,15 +184,33 @@ def _http_get(url: str) -> bytes:
                 follow_redirects=True,
                 verify=_ssl_verify,
             )
+            status = resp.status_code
+            if status == 404:
+                resp.raise_for_status()
+            if status == 429 or status >= 500:
+                limit = _RATE_RETRIES
+                resp.raise_for_status()
             resp.raise_for_status()
             return resp.content
         except (httpx.HTTPError, TimeoutError) as exc:
             last_exc = exc
-            if attempt < _RETRIES:
-                wait = _RETRY_BACKOFF * attempt
+            status = _status_code(exc)
+            if status == 404:
+                raise RuntimeError(f"GET failed (404): {url}") from exc
+            if _ssl_verify is not False and _is_cert_error(exc):
+                _disable_ssl_verify(exc)
+                continue
+            if status == 429 or (status is not None and status >= 500):
+                limit = _RATE_RETRIES
+            if attempt < limit:
+                if status == 429 or (status is not None and status >= 500):
+                    wait = _retry_delay(attempt, exc)
+                else:
+                    wait = _RETRY_BACKOFF * attempt
                 logger.warning("  attempt %d failed (%s), retrying in %ds…", attempt, exc, wait)
                 time.sleep(wait)
-    raise RuntimeError(f"GET failed after {_RETRIES} attempts: {url} ({last_exc})")
+            attempt += 1
+    raise RuntimeError(f"GET failed after {limit} attempts: {url} ({last_exc})")
 
 
 def _slugify(title: str) -> str:
@@ -179,76 +244,292 @@ def _parse_ssr_props(slug: str) -> dict[str, Any]:
         raise RuntimeError(f"{slug}: ssr-props JSON did not parse ({exc})") from exc
 
 
-def discover_specs(slug: str) -> list[dict[str, str]]:
-    """Discover the CURRENT branch's OpenAPI specs as ``[{filename, uuid}]``.
+def _registry_list(node: Any) -> list[Any]:
+    if not isinstance(node, dict):
+        return []
+    regs = node.get("apiRegistries")
+    if isinstance(regs, list) and regs:
+        return regs
+    return []
 
-    ``apiDefinitions`` is the active branch's live set; ``apiRegistries`` holds
-    every uploaded version keyed by a per-file ``uuid`` — which is what the raw
-    OAS endpoint fetches by.  We take the current filenames and resolve each to
-    its registry uuid (last/most-recent entry wins on a duplicate filename).
+
+def registry_entries(props: dict[str, Any]) -> list[Any]:
+    """Filename/uuid rows for the version the reference page rendered.
+
+    Older hubs stored these on ``context.project.stable``.  That object is now
+    often only ``{"version": "<id>"}``.  The rows live on the rendered version,
+    which is also ``context.project.child.stable``.
     """
-    props = _parse_ssr_props(slug)
-    api_defs = props.get("apiDefinitions") or []
-    registries = (
-        (((props.get("context") or {}).get("project") or {}).get("stable") or {})
-        .get("apiRegistries") or []
+    context = props.get("context") if isinstance(props.get("context"), dict) else {}
+    project = context.get("project") if isinstance(context.get("project"), dict) else {}
+    child = project.get("child") if isinstance(project.get("child"), dict) else {}
+    candidates = (
+        props.get("version"),
+        context.get("version"),
+        child.get("stable") if isinstance(child, dict) else None,
+        project.get("stable"),
     )
+    for node in candidates:
+        regs = _registry_list(node)
+        if regs:
+            return regs
+    return []
 
+
+def category_title_from_uri(uri: str) -> str:
+    """Title encoded after ``/categories/reference/`` in a sidebar category URI."""
+    if not isinstance(uri, str):
+        return ""
+    match = _CATEGORY_RE.search(uri)
+    if not match:
+        return ""
+    return unquote(match.group(1))
+
+
+def sidebar_endpoints(props: dict[str, Any]) -> list[dict[str, str]]:
+    """Endpoint pages from ``ssr-props`` sidebar, in document order.
+
+    Each item is ``{"slug", "category"}`` where category is the URL-decoded
+    reference category title (the uploaded-definition grouping).
+    """
+    found: list[dict[str, str]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        if node.get("type") == "endpoint":
+            page_slug = node.get("slug")
+            if page_slug:
+                found.append(
+                    {
+                        "slug": str(page_slug),
+                        "category": category_title_from_uri(str(node.get("category") or "")),
+                    }
+                )
+        pages = node.get("pages")
+        if isinstance(pages, list):
+            walk(pages)
+
+    walk(props.get("sidebar"))
+    return found
+
+
+def openapi_definitions(props: dict[str, Any]) -> list[dict[str, str]]:
+    """Current openapi/swagger uploads as ``[{filename, uuid}]``.
+
+    ``uuid`` is the registry id when ReadMe still publishes one, else ``""``.
+    Definitions are not dropped for a missing uuid: the hub no longer serves
+    the registry download, and the id is only provenance.
+    """
     uuid_by_file: dict[str, str] = {}
-    for reg in registries:
+    for reg in registry_entries(props):
+        if not isinstance(reg, dict):
+            continue
         filename, uuid = reg.get("filename"), reg.get("uuid")
         if filename and uuid:
-            uuid_by_file[filename] = uuid  # later entries (more recent) override
+            uuid_by_file[str(filename)] = str(uuid)
 
     specs: list[dict[str, str]] = []
-    for definition in api_defs:
-        if definition.get("type") not in (None, "openapi"):
-            continue  # skip non-OpenAPI definitions
-        filename = definition.get("filename")
-        uuid = uuid_by_file.get(filename or "")
-        if not uuid:
+    seen: set[str] = set()
+    for definition in props.get("apiDefinitions") or []:
+        if not isinstance(definition, dict):
             continue
-        specs.append({"filename": filename, "uuid": uuid})
-
-    if not specs:
-        raise RuntimeError(f"{slug}: no OpenAPI definitions found in ssr-props apiDefinitions")
+        if definition.get("type") not in ("openapi", "swagger"):
+            continue
+        filename = definition.get("filename")
+        if not filename or filename in seen:
+            continue
+        seen.add(filename)
+        uuid = uuid_by_file.get(filename) or definition.get("uuid") or ""
+        specs.append({"filename": str(filename), "uuid": str(uuid) if uuid else ""})
     return specs
 
 
-def fetch_spec(uuid: str) -> dict[str, Any] | None:
-    """Fetch one compiled OAS by its ReadMe api-registry uuid.
+def definition_for_category(category: str, filenames: list[str]) -> str | None:
+    """Map a sidebar category title to one uploaded definition filename.
 
-    Returns the OAS dict, or None if the response isn't a valid OpenAPI doc.
+    A project with a single OpenAPI definition uses that file.  Otherwise
+    ``_slugify(category)`` must equal a filename stem, or match exactly one
+    stem that starts with ``_slugify(category) + "-"``.
     """
-    raw = _http_get(f"{_README_REGISTRY}/{uuid}")
-    try:
-        obj = json.loads(raw)
-    except json.JSONDecodeError:
+    names = [name for name in filenames if name]
+    if len(names) == 1:
+        return names[0]
+    target = _slugify(category)
+    exact = [name for name in names if Path(name).stem == target]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
         return None
-    return obj if _looks_like_oas(obj) else None
+    prefix = target + "-"
+    prefixed = [name for name in names if Path(name).stem.startswith(prefix)]
+    if len(prefixed) == 1:
+        return prefixed[0]
+    return None
+
+
+def oas_from_markdown(text: str) -> dict[str, Any] | None:
+    """First fenced ```json block that is an OpenAPI document, or None."""
+    for match in _MD_JSON_FENCE_RE.finditer(text or ""):
+        try:
+            obj = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        if _looks_like_oas(obj):
+            return obj
+    return None
+
+
+def _keep_first(bucket: dict[str, Any], key: str, value: Any, label: str) -> None:
+    if key not in bucket:
+        bucket[key] = value
+        return
+    if bucket[key] != value:
+        logger.warning("  keeping first %s; a later fragment disagreed", label)
+
+
+def merge_oas_fragments(fragments: list[dict[str, Any]]) -> dict[str, Any]:
+    """Union one-operation OpenAPI documents into one definition.
+
+    Paths are merged per method, components per section, tags by name.
+    The first fragment wins ``openapi`` / ``swagger``, ``info``, ``servers``,
+    and top-level ``security``.  A later disagreement on the same path method
+    or component keeps the first value and logs a warning.
+    """
+    merged: dict[str, Any] = {}
+    paths: dict[str, Any] = {}
+    components: dict[str, Any] = {}
+    tags: list[Any] = []
+    tag_names: set[str] = set()
+
+    for frag in fragments:
+        if not isinstance(frag, dict):
+            continue
+        for key in ("openapi", "swagger", "info", "servers", "security"):
+            value = frag.get(key)
+            if key not in merged and value not in (None, "", [], {}):
+                merged[key] = value
+        for path, item in (frag.get("paths") or {}).items():
+            if not isinstance(item, dict):
+                continue
+            dest = paths.setdefault(path, {})
+            for method, operation in item.items():
+                _keep_first(dest, method, operation, f"{method.upper()} {path}")
+        for section, items in (frag.get("components") or {}).items():
+            if not isinstance(items, dict):
+                _keep_first(components, section, items, f"components.{section}")
+                continue
+            bucket = components.get(section)
+            if bucket is None:
+                components[section] = {}
+                bucket = components[section]
+            if not isinstance(bucket, dict):
+                continue
+            for name, value in items.items():
+                _keep_first(bucket, name, value, f"components.{section}.{name}")
+        for tag in frag.get("tags") or []:
+            if isinstance(tag, dict):
+                name = tag.get("name")
+                if name and name not in tag_names:
+                    tag_names.add(name)
+                    tags.append(tag)
+            elif isinstance(tag, str) and tag not in tag_names:
+                tag_names.add(tag)
+                tags.append({"name": tag})
+
+    if tags:
+        merged["tags"] = tags
+    merged["paths"] = paths
+    if components:
+        merged["components"] = components
+    return merged
+
+
+def _pages_by_definition(slug: str, props: dict[str, Any]) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
+    definitions = openapi_definitions(props)
+    if not definitions:
+        types = sorted(
+            {
+                str(item.get("type"))
+                for item in (props.get("apiDefinitions") or [])
+                if isinstance(item, dict) and item.get("type")
+            }
+        )
+        raise RuntimeError(
+            f"{slug}: no openapi/swagger definitions "
+            f"(apiDefinitions={len(props.get('apiDefinitions') or [])}, types={types or ['none']})"
+        )
+    filenames = [item["filename"] for item in definitions]
+    grouped: dict[str, list[str]] = {}
+    for endpoint in sidebar_endpoints(props):
+        filename = definition_for_category(endpoint["category"], filenames)
+        if not filename:
+            raise RuntimeError(
+                f"{slug}: category {endpoint['category']!r} "
+                f"(page {endpoint['slug']}) did not match an OpenAPI definition"
+            )
+        pages = grouped.setdefault(filename, [])
+        pages.append(endpoint["slug"])
+    for filename, pages in grouped.items():
+        if not pages:
+            raise RuntimeError(f"{slug}: {filename} matched a category but has no endpoint pages")
+    return definitions, grouped
+
+
+def _fetch_markdown_specs(slug: str, page_slugs: list[str]) -> list[dict[str, Any]]:
+    def load(page_slug: str) -> dict[str, Any]:
+        url = f"{HUB}/{slug}/reference/{page_slug}.md"
+        text = _http_get(url).decode("utf-8", "replace")
+        spec = oas_from_markdown(text)
+        if spec is None:
+            raise RuntimeError(f"{slug}: {page_slug}.md did not contain an OpenAPI document")
+        return spec
+
+    workers = min(_MD_WORKERS, len(page_slugs))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(load, page_slugs))
 
 
 def fetch_all_specs_for_project(slug: str) -> list[dict[str, Any]]:
-    """Discover and fetch all valid OpenAPI specs for a project.
+    """Rebuild each uploaded definition from public reference ``.md`` pages.
 
-    Returns a list of parsed OpenAPI spec dicts.
+    Returns a list of parsed OpenAPI spec dicts.  The ReadMe api-registry
+    download returns 404 for these projects, so each endpoint page's fenced
+    OpenAPI document is merged back into the definition it belongs to.
+    Definitions with no sidebar pages are skipped with a warning.
     """
-    discovered = discover_specs(slug)
-    logger.info("  discovered %d definition(s) for '%s'", len(discovered), slug)
+    props = _parse_ssr_props(slug)
+    definitions, grouped = _pages_by_definition(slug, props)
+    logger.info(
+        "  discovered %d definition(s), %d with reference pages, for '%s'",
+        len(definitions),
+        len(grouped),
+        slug,
+    )
 
     specs: list[dict[str, Any]] = []
-    for entry in discovered:
-        uuid = entry["uuid"]
-        logger.info("  fetching %s (uuid=%s) …", entry["filename"], uuid[:12])
-        spec = fetch_spec(uuid)
-        if spec is not None:
-            path_count = len(spec.get("paths", {}))
-            title = spec.get("info", {}).get("title", "?")
-            logger.info("    ✓ %s — %d paths", title, path_count)
-            specs.append(spec)
-        else:
-            logger.warning("    ✗ uuid %s did not return a valid OAS", uuid)
-
+    for entry in definitions:
+        filename = entry["filename"]
+        pages = grouped.get(filename) or []
+        if not pages:
+            logger.warning(
+                "  skipping %s: no sidebar reference pages, so it cannot be rebuilt from markdown",
+                filename,
+            )
+            continue
+        logger.info("  rebuilding %s from %d reference page(s)", filename, len(pages))
+        fragments = _fetch_markdown_specs(slug, pages)
+        spec = merge_oas_fragments(fragments)
+        if not _looks_like_oas(spec):
+            raise RuntimeError(f"{slug}: merged {filename} is not an OpenAPI document")
+        path_count = len(spec.get("paths") or {})
+        title = (spec.get("info") or {}).get("title", "?")
+        logger.info("    ✓ %s — %d paths", title, path_count)
+        specs.append(spec)
     return specs
 
 
