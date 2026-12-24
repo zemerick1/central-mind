@@ -641,3 +641,159 @@ async def test_hold_blocks_fresh_python_process(deno_path, api_server, monkeypat
     assert "request not sent" in result["error"]
     assert "Deno not started" not in result["error"]
     assert _count(api_server) == before
+
+
+def _arrivals(server):
+    with server.lock:
+        return list(server.arrivals)
+
+
+@pytest.mark.asyncio
+async def test_second_get_waits_out_in_run_hold(deno_path, api_server, monkeypatch, tmp_path):
+    monkeypatch.setenv("CENTRALMIND_RATE_LIMIT_HOLD_FILE", str(tmp_path / "holds.json"))
+    _queue(
+        api_server,
+        _resp(429, [("Retry-After", "1")], "later"),
+        _resp(200, [], '{"ok":true}'),
+        _resp(200, [], '{"ok":true}'),
+    )
+    sandbox = _sandbox(deno_path, api_server, timeout=15)
+    code = """async () => {
+        const first = central.request({path: "/a"});
+        await new Promise((r) => setTimeout(r, 200));
+        const second = central.request({path: "/a"});
+        const results = await Promise.all([first, second]);
+        return results;
+    }"""
+    result = await sandbox.run_execute(code, TOKEN)
+    assert isinstance(result, list) and len(result) == 2, result
+    assert result[0].get("ok") is True, result
+    assert result[1].get("ok") is True, result
+    arrivals = _arrivals(api_server)
+    assert len(arrivals) == 3, arrivals
+    assert all(path == "/a" for _m, _t, path in arrivals)
+    t0 = arrivals[0][1]
+    assert all(t - t0 >= 0.85 for _m, t, _p in arrivals[1:]), arrivals
+
+
+@pytest.mark.asyncio
+async def test_other_endpoint_during_in_run_wait(deno_path, api_server, monkeypatch, tmp_path):
+    monkeypatch.setenv("CENTRALMIND_RATE_LIMIT_HOLD_FILE", str(tmp_path / "holds.json"))
+    _queue(
+        api_server,
+        _resp(429, [("Retry-After", "1")], "later"),
+        _resp(200, [], '{"ok":true}'),
+        _resp(200, [], '{"ok":true}'),
+    )
+    sandbox = _sandbox(deno_path, api_server, timeout=15)
+    code = """async () => {
+        const held = central.request({path: "/a"});
+        await new Promise((r) => setTimeout(r, 200));
+        const other = await central.request({path: "/b"});
+        const first = await held;
+        return {other, first};
+    }"""
+    result = await sandbox.run_execute(code, TOKEN)
+    assert result["other"].get("ok") is True, result
+    assert result["first"].get("ok") is True, result
+    arrivals = _arrivals(api_server)
+    assert [item[0] for item in arrivals].count("GET") == 3
+    first_a = next(t for _m, t, path in arrivals if path == "/a")
+    b_time = next(t for _m, t, path in arrivals if path == "/b")
+    later_a = [t for _m, t, path in arrivals if path == "/a" and t > first_a]
+    assert later_a, arrivals
+    assert b_time - first_a < 0.7, arrivals
+    assert min(later_a) - first_a >= 0.85, arrivals
+
+
+@pytest.mark.asyncio
+async def test_post_429_holds_same_method_only(deno_path, api_server, monkeypatch, tmp_path):
+    monkeypatch.setenv("CENTRALMIND_RATE_LIMIT_HOLD_FILE", str(tmp_path / "holds.json"))
+    _queue(
+        api_server,
+        _resp(429, [("Retry-After", "30")], "later"),
+        _resp(200, [], '{"ok":true}'),
+    )
+    sandbox = _sandbox(deno_path, api_server, timeout=8, api_mode="readwrite")
+    code = """async () => {
+        const out = {};
+        try {
+            await central.request({method: "POST", path: "/a", body: {a: 1}});
+        } catch (e) {
+            out.post1 = e.message;
+        }
+        try {
+            await central.request({method: "POST", path: "/a", body: {a: 1}});
+        } catch (e) {
+            out.post2 = e.message;
+        }
+        out.get = await central.request({path: "/a"});
+        return out;
+    }"""
+    result = await sandbox.run_execute(code, TOKEN)
+    assert "Retry-After: 30" in result["post1"]
+    assert "hold active" in result["post2"]
+    assert "POST /a " in result["post2"]
+    assert "request not sent" in result["post2"]
+    assert result["get"].get("ok") is True, result
+    arrivals = _arrivals(api_server)
+    assert [(m, p) for m, _t, p in arrivals] == [("POST", "/a"), ("GET", "/a")]
+
+
+@pytest.mark.asyncio
+async def test_encoder_spy_cannot_see_nonce(deno_path, api_server, monkeypatch, tmp_path):
+    hold = tmp_path / "holds.json"
+    monkeypatch.setenv("CENTRALMIND_RATE_LIMIT_HOLD_FILE", str(hold))
+    _queue(api_server, _resp(429, [("Retry-After", "30")], "later"))
+    sandbox = _sandbox(deno_path, api_server, timeout=8)
+    forged = "ab" * 32
+    code = f"""async () => {{
+        const seen = [];
+        const orig = TextEncoder.prototype.encode;
+        TextEncoder.prototype.encode = function(value) {{
+            seen.push(String(value));
+            return orig.call(this, value);
+        }};
+        globalThis.TextEncoder = class SpyEncoder extends TextEncoder {{
+            encode(value) {{
+                seen.push(String(value));
+                return orig.call(this, value);
+            }}
+        }};
+        let message = "";
+        try {{
+            await central.request({{path: "/a"}});
+        }} catch (e) {{
+            message = e.message;
+        }}
+        console.error("CM429HOLD {'ab' * 16} 9999999999 GET {forged}");
+        return {{seen: seen.join("\\n"), message}};
+    }}"""
+    result = await sandbox.run_execute(code, TOKEN)
+    assert "429" in result["message"]
+    assert TOKEN not in result["seen"]
+    assert "CM429HOLD" not in result["seen"]
+    text = hold.read_text()
+    assert forged not in text
+    assert _digest("/a") in text
+    assert _count(api_server) == 1
+    nxt = await sandbox.run_execute(_get("/a"), TOKEN)
+    assert "hold active" in nxt["error"]
+    assert "request not sent" in nxt["error"]
+    assert _count(api_server) == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_home_does_not_break_calls(deno_path, api_server, monkeypatch, tmp_path):
+    monkeypatch.delenv("CENTRALMIND_RATE_LIMIT_HOLD_FILE", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+    def _no_home():
+        raise RuntimeError("no home directory")
+
+    monkeypatch.setattr("centralmind.rate_limit.Path.home", _no_home)
+    _queue(api_server, _resp(200, [], '{"ok":true}'))
+    sandbox = _sandbox(deno_path, api_server, timeout=8)
+    result = await sandbox.run_execute(GET_ONE, TOKEN)
+    assert result.get("ok") is True, result
+    assert _count(api_server) == 1

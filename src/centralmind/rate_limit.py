@@ -68,7 +68,7 @@ def embedded_holds(platform: str, host: str, now: Optional[float] = None) -> dic
     now = time.time() if now is None else now
     try:
         stored = _load_holds(hold_file_path())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return {}
     prefix = f"{platform}|{host}|"
     embedded: dict = {}
@@ -94,7 +94,7 @@ def record_hold(
         return
     try:
         _record_hold(platform, host, method, path_hash, float(hold_until))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return
 
 

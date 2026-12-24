@@ -542,6 +542,11 @@ try {{
 const __output = console.log.bind(console);
 // Captured before user code runs so a replaced Deno.stderr cannot drop hold markers.
 const __errWrite = Deno.stderr.writeSync.bind(Deno.stderr);
+const __encode = TextEncoder.prototype.encode.bind(new TextEncoder());
+const __now = Date.now.bind(Date);
+const __digest = crypto.subtle.digest.bind(crypto.subtle);
+const __fetch = globalThis.fetch.bind(globalThis);
+const __Uint8Array = Uint8Array;
 const __paceEnabled = {pace_enabled};
 const __deadlineMs = {deadline_ms};
 const __platform = {safe_platform};
@@ -574,57 +579,23 @@ const {self.client_name} = await (async () => {{
   }}
 
   const __holds = {seeded_holds};
+  const __armedThisRun = new Set();
   let __paceTail = Promise.resolve();
   let __nextStartMs = 0;
+  const __HOLD_SLACK_MS = 100;
+  const __HOLD_EXTRA_MS = 5;
+  const __MAX_PEER_WAITS = 2;
 
-  function __rotr(x, n) {{
-    return ((x >>> n) | (x << (32 - n))) >>> 0;
-  }}
-
-  function __sha256Hex(str) {{
-    const K = new Uint32Array([
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ]);
-    const msg = new TextEncoder().encode(str);
-    const bitLen = msg.length * 8;
-    const pad = (64 - ((msg.length + 9) % 64)) % 64;
-    const buf = new Uint8Array(msg.length + 1 + pad + 8);
-    buf.set(msg);
-    buf[msg.length] = 0x80;
-    const view = new DataView(buf.buffer);
-    view.setUint32(buf.length - 8, Math.floor(bitLen / 0x100000000));
-    view.setUint32(buf.length - 4, bitLen >>> 0);
-    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
-    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
-    const w = new Uint32Array(64);
-    for (let i = 0; i < buf.length; i += 64) {{
-      for (let t = 0; t < 16; t++) w[t] = view.getUint32(i + t * 4);
-      for (let t = 16; t < 64; t++) {{
-        const s0 = __rotr(w[t - 15], 7) ^ __rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
-        const s1 = __rotr(w[t - 2], 17) ^ __rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
-        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
-      }}
-      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
-      for (let t = 0; t < 64; t++) {{
-        const S1 = __rotr(e, 6) ^ __rotr(e, 11) ^ __rotr(e, 25);
-        const ch = (e & f) ^ (~e & g);
-        const t1 = (h + S1 + ch + K[t] + w[t]) >>> 0;
-        const S0 = __rotr(a, 2) ^ __rotr(a, 13) ^ __rotr(a, 22);
-        const maj = (a & b) ^ (a & c) ^ (b & c);
-        const t2 = (S0 + maj) >>> 0;
-        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
-      }}
-      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
-      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  async function __sha256Hex(str) {{
+    const buf = await __digest("SHA-256", __encode(str));
+    const bytes = new __Uint8Array(buf);
+    const hex = "0123456789abcdef";
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {{
+      const b = bytes[i];
+      out += hex[(b >> 4) & 15] + hex[b & 15];
     }}
-    return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => x.toString(16).padStart(8, "0")).join("");
+    return out;
   }}
 
   function __normalisePath(pathname) {{
@@ -650,7 +621,7 @@ const {self.client_name} = await (async () => {{
     }}
     const when = Date.parse(s);
     if (!Number.isNaN(when)) {{
-      return Math.max(0, (when - Date.now()) / 1000);
+      return Math.max(0, (when - __now()) / 1000);
     }}
     return __FALLBACK_WAIT_S;
   }}
@@ -673,39 +644,76 @@ const {self.client_name} = await (async () => {{
       + `rate-limit headers: ${{__rateLimitHeaderText(resp)}}; body: ${{bodyText}}`;
   }}
 
-  function __armHold(waitSec, method, pathHash) {{
-    const capped = Math.min(Math.max(waitSec, 0), __MAX_HOLD_S);
-    const untilSec = Date.now() / 1000 + capped;
-    const key = method + "|" + pathHash;
-    if (!(key in __holds) || untilSec > __holds[key]) __holds[key] = untilSec;
-    try {{
-      __errWrite(new TextEncoder().encode(
-        `CM429HOLD ${{__nonce}} ${{untilSec}} ${{method}} ${{pathHash}}\\n`
-      ));
-    }} catch (_e) {{
-      // Marker is best-effort; the in-run hold still applies.
-    }}
+  function __remainingMs(key) {{
+    const until = __holds[key];
+    if (typeof until !== "number") return 0;
+    return until * 1000 - __now();
   }}
 
-  function __throwIfHeld(method, pathname, pathHash) {{
-    const key = method + "|" + pathHash;
-    const until = __holds[key];
-    if (typeof until !== "number" || until <= Date.now() / 1000) return;
-    const secs = Math.max(0, Math.ceil(until - Date.now() / 1000));
-    throw new Error(
+  function __heldError(method, pathname, key) {{
+    const secs = Math.max(0, Math.ceil(__remainingMs(key) / 1000));
+    return new Error(
       `API error 429: rate-limit hold active for ${{method}} ${{pathname}} on ${{__platform}} ${{__host}}; `
       + `retry in ${{secs}}s (request not sent)`
     );
   }}
 
+  function __armHold(waitSec, method, pathHash) {{
+    const capped = Math.min(Math.max(waitSec, 0), __MAX_HOLD_S);
+    const untilSec = __now() / 1000 + capped;
+    const key = method + "|" + pathHash;
+    if (!(key in __holds) || untilSec > __holds[key]) __holds[key] = untilSec;
+    __armedThisRun.add(key);
+    try {{
+      __errWrite(__encode(`CM429HOLD ${{__nonce}} ${{untilSec}} ${{method}} ${{pathHash}}\\n`));
+    }} catch (_e) {{
+      // Marker is best-effort; the in-run hold still applies.
+    }}
+  }}
+
+  async function __sleep(ms) {{
+    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+  }}
+
+  // Seeded holds and non-GET holds throw. An in-run GET hold is waited out
+  // when it still fits before the deadline (at most two waits). A retry that
+  // wakes a few milliseconds early may sleep out the last 100ms of its own hold.
+  async function __waitHold(method, pathname, pathHash, state) {{
+    const key = method + "|" + pathHash;
+    for (;;) {{
+      let remaining = __remainingMs(key);
+      if (remaining <= 0) {{
+        state.afterOwn = false;
+        return;
+      }}
+      if (method !== "GET" || !__armedThisRun.has(key)) {{
+        throw __heldError(method, pathname, key);
+      }}
+      if (state.afterOwn && remaining <= __HOLD_SLACK_MS) {{
+        await __sleep(remaining + __HOLD_EXTRA_MS);
+        state.afterOwn = false;
+        continue;
+      }}
+      state.afterOwn = false;
+      if (state.peerWaits >= __MAX_PEER_WAITS) {{
+        throw __heldError(method, pathname, key);
+      }}
+      if (remaining + __RETRY_MARGIN_S * 1000 > __deadlineMs - __now()) {{
+        throw __heldError(method, pathname, key);
+      }}
+      state.peerWaits += 1;
+      await __sleep(remaining + __HOLD_EXTRA_MS);
+    }}
+  }}
+
   function __pace() {{
     if (!__paceEnabled) return Promise.resolve();
     const run = __paceTail.then(async () => {{
-      const now = Date.now();
+      const now = __now();
       const startAt = Math.max(now, __nextStartMs);
       __nextStartMs = startAt + __PACE_MS;
       const wait = startAt - now;
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+      if (wait > 0) await __sleep(wait);
     }});
     __paceTail = run.then(() => {{}}, () => {{}});
     return run;
@@ -768,26 +776,33 @@ const {self.client_name} = await (async () => {{
       }}
 
       const __ep = __normalisePath(url.pathname);
-      const __pathHash = __sha256Hex(__ep);
+      let __pathHash;
+      try {{
+        __pathHash = await __sha256Hex(__ep);
+      }} catch (_e) {{
+        throw new Error("API error: failed to hash request path");
+      }}
+      const __holdState = {{ peerWaits: 0, afterOwn: false }};
       let __retries = 0;
       while (true) {{
-        __throwIfHeld(upperMethod, __ep, __pathHash);
+        await __waitHold(upperMethod, __ep, __pathHash, __holdState);
         await __pace();
-        __throwIfHeld(upperMethod, __ep, __pathHash);
+        await __waitHold(upperMethod, __ep, __pathHash, __holdState);
 
-        const resp = await fetch(url.toString(), opts);
+        const resp = await __fetch(url.toString(), opts);
         if (resp.status === 429) {{
           const raRaw = resp.headers.get("retry-after");
           const waitSec = __retryAfterSeconds(raRaw);
-          const willRetry = upperMethod === "GET"
-            && __retries < __MAX_GET_RETRIES
-            && (waitSec + __RETRY_MARGIN_S) * 1000 <= (__deadlineMs - Date.now());
-          if (!willRetry) __armHold(waitSec, upperMethod, __pathHash);
+          __armHold(waitSec, upperMethod, __pathHash);
           const bodyText = await resp.text();
           const message = __format429(resp, bodyText, waitSec, raRaw);
+          const willRetry = upperMethod === "GET"
+            && __retries < __MAX_GET_RETRIES
+            && (waitSec + __RETRY_MARGIN_S) * 1000 <= (__deadlineMs - __now());
           if (willRetry) {{
             __retries += 1;
-            if (waitSec > 0) await new Promise((r) => setTimeout(r, waitSec * 1000));
+            if (waitSec > 0) await __sleep(waitSec * 1000);
+            __holdState.afterOwn = true;
             continue;
           }}
           throw new Error(message);
