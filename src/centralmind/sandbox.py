@@ -5,12 +5,20 @@ import json
 import logging
 import os
 import platform
+import secrets
 import signal
 import tempfile
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from .rate_limit import (
+    embedded_holds,
+    host_from_base_url,
+    record_hold,
+    strip_hold_markers,
+)
 
 IS_WINDOWS = platform.system() == "Windows"
 
@@ -50,6 +58,26 @@ def _scrub_dict(d: Any, token: str) -> Any:
     if isinstance(d, list):
         return [_scrub_dict(item, token) for item in d]
     return d
+
+
+def _apply_output_policy(
+    stdout_text: str,
+    stderr_text: str,
+    token_to_scrub: Optional[str],
+    hold_ctx: Optional[Tuple[str, str, str]],
+) -> tuple[str, str]:
+    """Scrub secrets, honor 429 hold markers, and keep the nonce out of output."""
+    if token_to_scrub:
+        stdout_text = _scrub_token(stdout_text, token_to_scrub)
+        stderr_text = _scrub_token(stderr_text, token_to_scrub)
+    if hold_ctx:
+        nonce, platform, host = hold_ctx
+        stderr_text, entries = strip_hold_markers(stderr_text, nonce)
+        for method, path_hash, hold_until in entries:
+            record_hold(platform, host, method, path_hash, hold_until)
+        stdout_text = _scrub_token(stdout_text, nonce)
+        stderr_text = _scrub_token(stderr_text, nonce)
+    return stdout_text, stderr_text
 
 
 # Valid API mode → allowed HTTP methods mapping
@@ -225,6 +253,7 @@ class DenoSandbox:
         args: list[str],
         stdin_data: bytes = None,
         token_to_scrub: str = None,
+        hold_ctx: Optional[Tuple[str, str, str]] = None,
     ) -> Dict[str, Any]:
         """Run JavaScript code in Deno with specified arguments.
         
@@ -233,6 +262,7 @@ class DenoSandbox:
             args: Deno command line arguments
             stdin_data: Optional data to pipe to stdin (for secure token passing)
             token_to_scrub: Optional token to scrub from all output (security)
+            hold_ctx: Optional (nonce, platform, host) for 429 hold markers
         """
         # Check rate limit
         rate_error = self._check_rate_limit()
@@ -241,7 +271,9 @@ class DenoSandbox:
         
         # Acquire concurrency semaphore
         async with self._semaphore:
-            return await self._run_deno_inner(js_code, args, stdin_data, token_to_scrub)
+            return await self._run_deno_inner(
+                js_code, args, stdin_data, token_to_scrub, hold_ctx,
+            )
 
     async def _run_deno_inner(
         self,
@@ -249,6 +281,7 @@ class DenoSandbox:
         args: list[str],
         stdin_data: bytes = None,
         token_to_scrub: str = None,
+        hold_ctx: Optional[Tuple[str, str, str]] = None,
     ) -> Dict[str, Any]:
         """Inner Deno execution (after rate limit and concurrency checks)."""
         # BUG 2 FIX: Create temp file with secure permissions and write atomically
@@ -316,6 +349,7 @@ class DenoSandbox:
                     except (ProcessLookupError, OSError):
                         pass  # Process already dead
                 await process.wait()
+                # A hold from a run killed by the timeout is not recorded.
                 return {
                     "error": f"Execution timed out after {self.timeout} seconds",
                     "stderr": "",
@@ -325,10 +359,11 @@ class DenoSandbox:
             stdout_text = stdout.decode("utf-8")
             stderr_text = stderr.decode("utf-8")
             
-            # Scrub token from output BEFORE any logging or processing
-            if token_to_scrub:
-                stdout_text = _scrub_token(stdout_text, token_to_scrub)
-                stderr_text = _scrub_token(stderr_text, token_to_scrub)
+            # Scrub token, consume 429 markers, and strip the per-run nonce
+            # BEFORE any logging or processing.
+            stdout_text, stderr_text = _apply_output_policy(
+                stdout_text, stderr_text, token_to_scrub, hold_ctx,
+            )
             
             # Log stderr if present (truncated for security)
             if stderr_text:
@@ -369,6 +404,8 @@ class DenoSandbox:
                 # Scrub result dict
                 if token_to_scrub:
                     result = _scrub_dict(result, token_to_scrub)
+                if hold_ctx:
+                    result = _scrub_dict(result, hold_ctx[0])
                 return result
             
             try:
@@ -376,6 +413,8 @@ class DenoSandbox:
                 # Scrub token from result dict
                 if token_to_scrub:
                     result = _scrub_dict(result, token_to_scrub)
+                if hold_ctx:
+                    result = _scrub_dict(result, hold_ctx[0])
                 return result
             except json.JSONDecodeError as e:
                 logger.error(f"Failed to parse Deno output as JSON: {e}")
@@ -388,6 +427,8 @@ class DenoSandbox:
                 # Scrub result dict
                 if token_to_scrub:
                     result = _scrub_dict(result, token_to_scrub)
+                if hold_ctx:
+                    result = _scrub_dict(result, hold_ctx[0])
                 return result
         
         finally:
@@ -480,24 +521,202 @@ try {{
             target_host = parsed.hostname or target_host
 
         target_base_url = base_url or self.base_url or f"https://{target_host}"
+        rate_host = host_from_base_url(target_base_url)
+        seeded_holds = json.dumps(embedded_holds(self.client_name, rate_host))
+
+        # Per-run nonce so user code cannot forge a 429 hold marker. Stdin is
+        # the nonce, a newline, then the token. Neither value is embedded in the JS source.
+        hold_nonce = secrets.token_hex(16)
+        # Sandbox deadline (epoch ms). GET retries must fit before this, with margin.
+        deadline_ms = int(time.time() * 1000 + self.timeout * 1000)
+        pace_enabled = "true" if self.client_name == "central" else "false"
         
         # Build JavaScript wrapper with API client
         # SECURITY: Token is passed via stdin, NOT embedded in source code
         safe_base_url = _js_safe_string(target_base_url)
+        safe_platform = _js_safe_string(self.client_name)
+        safe_host = _js_safe_string(rate_host)
         js_methods = json.dumps(self.allowed_methods)
         # IIFE pattern ensures _token is in closure scope, unreachable from user code
         js_template = f'''// Freeze output function so user code can't override it
 const __output = console.log.bind(console);
+// Captured before user code runs so a replaced Deno.stderr cannot drop hold markers.
+const __errWrite = Deno.stderr.writeSync.bind(Deno.stderr);
+const __encode = TextEncoder.prototype.encode.bind(new TextEncoder());
+const __now = Date.now.bind(Date);
+const __digest = crypto.subtle.digest.bind(crypto.subtle);
+const __fetch = globalThis.fetch.bind(globalThis);
+const __Uint8Array = Uint8Array;
+const __paceEnabled = {pace_enabled};
+const __deadlineMs = {deadline_ms};
+const __platform = {safe_platform};
+const __host = {safe_host};
+// Missing, empty, negative, or unparseable Retry-After falls back to 1 second.
+const __FALLBACK_WAIT_S = 1;
+// Holds are capped at 3600s. The error text still reports the uncapped wait.
+const __MAX_HOLD_S = 3600;
+const __RETRY_MARGIN_S = 2;
+const __MAX_GET_RETRIES = 2;
+const __PACE_MS = 125;
 
 // SECURITY: Token read and client object created inside IIFE
-// _token only exists in closure scope, inaccessible to user code
+// _token and the hold nonce only exist in closure scope, inaccessible to user code
 const {self.client_name} = await (async () => {{
-  let _token;
+  let __nonce = "";
+  let _token = "";
   try {{
-    _token = await new Response(Deno.stdin.readable).text();
+    const _raw = await new Response(Deno.stdin.readable).text();
+    const _nl = _raw.indexOf("\\n");
+    if (_nl === -1) {{
+      _token = _raw;
+    }} else {{
+      __nonce = _raw.slice(0, _nl);
+      _token = _raw.slice(_nl + 1);
+    }}
   }} catch(e) {{
     __output(JSON.stringify({{error: "Failed to read authentication token: " + e.message}}));
     Deno.exit(1);
+  }}
+
+  const __holds = {seeded_holds};
+  const __armedThisRun = new Set();
+  let __paceTail = Promise.resolve();
+  let __nextStartMs = 0;
+  const __HOLD_SLACK_MS = 100;
+  const __HOLD_EXTRA_MS = 5;
+  const __MAX_PEER_WAITS = 2;
+
+  async function __sha256Hex(str) {{
+    const buf = await __digest("SHA-256", __encode(str));
+    const bytes = new __Uint8Array(buf);
+    const hex = "0123456789abcdef";
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {{
+      const b = bytes[i];
+      out += hex[(b >> 4) & 15] + hex[b & 15];
+    }}
+    return out;
+  }}
+
+  function __normalisePath(pathname) {{
+    let p = pathname || "/";
+    if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+    return p;
+  }}
+
+  function __fmtSecs(n) {{
+    if (!Number.isFinite(n)) return String(__FALLBACK_WAIT_S);
+    const rounded = Math.round(n * 1000) / 1000;
+    return String(rounded);
+  }}
+
+  // Retry-After is delta-seconds, or an HTTP-date (max(0, date-now) seconds).
+  function __retryAfterSeconds(raRaw) {{
+    if (raRaw === null || raRaw === undefined) return __FALLBACK_WAIT_S;
+    const s = String(raRaw).trim();
+    if (s === "") return __FALLBACK_WAIT_S;
+    if (/^\\d+(\\.\\d+)?$/.test(s)) {{
+      const n = Number(s);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }}
+    const when = Date.parse(s);
+    if (!Number.isNaN(when)) {{
+      return Math.max(0, (when - __now()) / 1000);
+    }}
+    return __FALLBACK_WAIT_S;
+  }}
+
+  function __rateLimitHeaderText(resp) {{
+    const parts = [];
+    for (const [name, value] of resp.headers) {{
+      const n = String(name).toLowerCase();
+      if (n.startsWith("ratelimit-") || n.startsWith("x-ratelimit-") || n.startsWith("x-rate-limit-")) {{
+        parts.push(name + "=" + value);
+      }}
+    }}
+    return parts.length ? parts.join(", ") : "none";
+  }}
+
+  function __format429(resp, bodyText, waitSec, raRaw) {{
+    const raShown = (raRaw === null || raRaw === undefined || String(raRaw).trim() === "")
+      ? "missing" : String(raRaw);
+    return `API error 429: Retry-After: ${{raShown}}; wait ${{__fmtSecs(waitSec)}}s; `
+      + `rate-limit headers: ${{__rateLimitHeaderText(resp)}}; body: ${{bodyText}}`;
+  }}
+
+  function __remainingMs(key) {{
+    const until = __holds[key];
+    if (typeof until !== "number") return 0;
+    return until * 1000 - __now();
+  }}
+
+  function __heldError(method, pathname, key) {{
+    const secs = Math.max(0, Math.ceil(__remainingMs(key) / 1000));
+    return new Error(
+      `API error 429: rate-limit hold active for ${{method}} ${{pathname}} on ${{__platform}} ${{__host}}; `
+      + `retry in ${{secs}}s (request not sent)`
+    );
+  }}
+
+  function __armHold(waitSec, method, pathHash) {{
+    const capped = Math.min(Math.max(waitSec, 0), __MAX_HOLD_S);
+    const untilSec = __now() / 1000 + capped;
+    const key = method + "|" + pathHash;
+    if (!(key in __holds) || untilSec > __holds[key]) __holds[key] = untilSec;
+    __armedThisRun.add(key);
+    try {{
+      __errWrite(__encode(`CM429HOLD ${{__nonce}} ${{untilSec}} ${{method}} ${{pathHash}}\\n`));
+    }} catch (_e) {{
+      // Marker is best-effort; the in-run hold still applies.
+    }}
+  }}
+
+  async function __sleep(ms) {{
+    if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+  }}
+
+  // Seeded holds and non-GET holds throw. An in-run GET hold is waited out
+  // when it still fits before the deadline (at most two waits). A retry that
+  // wakes a few milliseconds early may sleep out the last 100ms of its own hold.
+  async function __waitHold(method, pathname, pathHash, state) {{
+    const key = method + "|" + pathHash;
+    for (;;) {{
+      let remaining = __remainingMs(key);
+      if (remaining <= 0) {{
+        state.afterOwn = false;
+        return;
+      }}
+      if (method !== "GET" || !__armedThisRun.has(key)) {{
+        throw __heldError(method, pathname, key);
+      }}
+      if (state.afterOwn && remaining <= __HOLD_SLACK_MS) {{
+        await __sleep(remaining + __HOLD_EXTRA_MS);
+        state.afterOwn = false;
+        continue;
+      }}
+      state.afterOwn = false;
+      if (state.peerWaits >= __MAX_PEER_WAITS) {{
+        throw __heldError(method, pathname, key);
+      }}
+      if (remaining + __RETRY_MARGIN_S * 1000 > __deadlineMs - __now()) {{
+        throw __heldError(method, pathname, key);
+      }}
+      state.peerWaits += 1;
+      await __sleep(remaining + __HOLD_EXTRA_MS);
+    }}
+  }}
+
+  function __pace() {{
+    if (!__paceEnabled) return Promise.resolve();
+    const run = __paceTail.then(async () => {{
+      const now = __now();
+      const startAt = Math.max(now, __nextStartMs);
+      __nextStartMs = startAt + __PACE_MS;
+      const wait = startAt - now;
+      if (wait > 0) await __sleep(wait);
+    }});
+    __paceTail = run.then(() => {{}}, () => {{}});
+    return run;
   }}
   
   const __allowedMethods = Object.freeze({js_methods});
@@ -555,15 +774,53 @@ const {self.client_name} = await (async () => {{
       if (body && upperMethod !== 'GET') {{
         opts.body = JSON.stringify(body);
       }}
-      
-      const resp = await fetch(url.toString(), opts);
-      const data = await resp.json();
-      
-      if (!resp.ok) {{
-        throw new Error(`API error ${{resp.status}}: ${{JSON.stringify(data)}}`);
+
+      const __ep = __normalisePath(url.pathname);
+      let __pathHash;
+      try {{
+        __pathHash = await __sha256Hex(__ep);
+      }} catch (_e) {{
+        throw new Error("API error: failed to hash request path");
       }}
-      
-      return data;
+      const __holdState = {{ peerWaits: 0, afterOwn: false }};
+      let __retries = 0;
+      while (true) {{
+        await __waitHold(upperMethod, __ep, __pathHash, __holdState);
+        await __pace();
+        await __waitHold(upperMethod, __ep, __pathHash, __holdState);
+
+        const resp = await __fetch(url.toString(), opts);
+        if (resp.status === 429) {{
+          const raRaw = resp.headers.get("retry-after");
+          const waitSec = __retryAfterSeconds(raRaw);
+          __armHold(waitSec, upperMethod, __pathHash);
+          const bodyText = await resp.text();
+          const message = __format429(resp, bodyText, waitSec, raRaw);
+          const willRetry = upperMethod === "GET"
+            && __retries < __MAX_GET_RETRIES
+            && (waitSec + __RETRY_MARGIN_S) * 1000 <= (__deadlineMs - __now());
+          if (willRetry) {{
+            __retries += 1;
+            if (waitSec > 0) await __sleep(waitSec * 1000);
+            __holdState.afterOwn = true;
+            continue;
+          }}
+          throw new Error(message);
+        }}
+        if (!resp.ok) {{
+          const text = await resp.text();
+          let parsed;
+          let okJson = true;
+          try {{
+            parsed = JSON.parse(text);
+          }} catch (_e) {{
+            okJson = false;
+          }}
+          if (!okJson) throw new Error(`API error ${{resp.status}}: ${{text}}`);
+          throw new Error(`API error ${{resp.status}}: ${{JSON.stringify(parsed)}}`);
+        }}
+        return await resp.json();
+      }}
     }}
   }});
 }})();
@@ -590,12 +847,14 @@ try {{
             "--deny-run",
         ]
         
-        # Pass token via stdin and scrub from all output
+        # Pass nonce and token via stdin and scrub both from all output
+        stdin_data = (hold_nonce + "\n" + api_token).encode("utf-8")
         return await self._run_deno(
             js_template,
             deno_args,
-            stdin_data=api_token.encode("utf-8"),
+            stdin_data=stdin_data,
             token_to_scrub=api_token,
+            hold_ctx=(hold_nonce, self.client_name, rate_host),
         )
         
         # Pass token via stdin and scrub from all output
